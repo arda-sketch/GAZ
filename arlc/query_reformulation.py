@@ -53,8 +53,8 @@ _COMPARISON_KEYWORDS = [
     "any", "was there", "were there", "do they", "does it",
 ]
 
-_DATE_KEYWORDS = ["date of issue", "issued", "dated", "when"]
-_CLAIM_KEYWORDS = ["claim", "value", "amount", " AED", "dirhams"]
+_DATE_KEYWORDS = ["date of issue", "issued", "dated", "when", "earlier", "later"]
+_CLAIM_KEYWORDS = ["claim", "value", "amount", "aed", "dirhams", "higher", "lower", "greater"]
 _SECTION_KEYWORDS = {
     "title page", "title", "cover page", "first page",
     "last page", "conclusion", "introduction", "background",
@@ -62,12 +62,33 @@ _SECTION_KEYWORDS = {
     "it is hereby ordered", "ordered that", "judgment",
 }
 
+_CLASSIFICATION_PROMPT = """You are a legal query classifier. Classify the question into ONE of these types:
+
+- SINGLE_DOC: Question about one specific case or law (e.g., "Who is defendant in case X?", "What does Article 5 say?")
+- DATE_COMPARE: Compare dates between cases (e.g., "Which case has earlier date: A or B?", "When was X issued?")
+- CLAIM_COMPARE: Compare monetary values between cases (e.g., "Which case has higher claim: A or B?", "What is the claim value?")
+- CROSS_CASE: Find common elements across multiple cases (e.g., "Do cases A and B share parties?", "Was there a judge in both?")
+- LAW_LOOKUP: Question about a law or article (e.g., "Under Article 8 of the Operating Law...", "What does the Law say about...")
+- SECTION_LOOKUP: Look up specific section of a document (e.g., "From the conclusion section...", "According to the last page...")
+
+Question: {question}
+
+Return ONLY the type (e.g., SINGLE_DOC, DATE_COMPARE, etc.). No explanation."""
+
 
 class QueryClassifier:
-    """Classifies queries to determine retrieval strategy."""
+    """Classifies queries using LLM to determine retrieval strategy."""
+
+    def __init__(self, llm: Any | None = None) -> None:
+        self.llm = llm
 
     def classify(self, question: str) -> QueryType:
-        """Classify a question into a QueryType."""
+        """Classify a question into a QueryType using keyword fallback (faster)."""
+        # Skip LLM for faster processing - use keyword-based classification
+        return self._keyword_fallback(question)
+
+    def _keyword_fallback(self, question: str) -> QueryType:
+        """Fallback to keyword-based classification."""
         features = self._extract_features(question)
         
         # Section-specific lookup
@@ -286,7 +307,7 @@ class MultiStepRetriever:
     ) -> None:
         self.retriever = base_retriever
         self.llm = llm
-        self.classifier = QueryClassifier()
+        self.classifier = QueryClassifier(llm=llm)
         self.reformer = QueryReformer()
 
     def retrieve(self, question: str, *, embedding_model: Any, answer_type: str = "free_text") -> tuple[str, list[Any]]:
@@ -310,6 +331,9 @@ class MultiStepRetriever:
         
         # Multi-step retrieval
         sub_queries = self.reformer.reformulate(question)
+        
+        print(f"    [Query Reformulation] Type: {query_type.value}")
+        print(f"    [Query Reformulation] Sub-queries: {sub_queries}")
         
         if len(sub_queries) == 1:
             # Couldn't reformulate, use direct
@@ -335,6 +359,15 @@ class MultiStepRetriever:
             all_contexts.append(f"--- Query: {sub_q} ---\n{context}")
             all_pages.extend(pages)
         
-        combined_context = "\n\n".join(all_contexts)
+        # Add comparison instructions based on query type
+        comparison_instruction = ""
+        if query_type == QueryType.DATE_COMPARE:
+            comparison_instruction = "\n\nIMPORTANT: Compare the dates from each query above and state which case/document has the EARLIER date. Return ONLY the case name (e.g., 'SCT 295/2025')."
+        elif query_type == QueryType.CLAIM_COMPARE:
+            comparison_instruction = "\n\nIMPORTANT: Compare the claim values from each query above and state which case/document has the HIGHER value. Return ONLY the case name (e.g., 'SCT 295/2025')."
+        elif query_type == QueryType.CROSS_CASE_ANALYSIS:
+            comparison_instruction = "\n\nIMPORTANT: Analyze all the information above and determine if there are any common entities (parties, judges, etc.) across the cases. Answer based on the comparison."
+        
+        combined_context = "\n\n".join(all_contexts) + comparison_instruction
         
         return combined_context, all_pages

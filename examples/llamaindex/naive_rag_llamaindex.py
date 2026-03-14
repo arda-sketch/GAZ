@@ -879,13 +879,14 @@ def main() -> None:
         question_text = question_item["question"]
         question_id = question_item["id"]
         answer_type = question_item.get("answer_type", "free_text")
-        print(f"[{index_number}/{len(questions)}] {question_id}")
+        print(f"[{index_number}/{len(questions)}] {question_id}", flush=True)
 
         context, retrieved_pages = multi_retriever.retrieve(
             question_text,
             embedding_model=embedding_model,
             answer_type=answer_type,
         )
+        print(f"  Retrieved context ({len(context)} chars)", flush=True)
         prompt = build_prompt(context, question_text, answer_type)
 
         telemetry_timer = TelemetryTimer()
