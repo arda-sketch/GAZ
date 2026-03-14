@@ -88,6 +88,425 @@ class RetrievedPage:
     lexical_rank: int | None = None
 
 
+@dataclass(frozen=True)
+class LegalChunk:
+    """Chunk-level retrieval unit within a page with enhanced legal metadata."""
+
+    doc_id: str
+    page_number: int
+    chunk_index: int
+    text: str
+    retrieval_text: str
+    doc_title: str
+    doc_type: str
+    doc_reference: str
+    section_path: tuple[str, ...]
+    content_type: str
+    metadata_blob: str
+    case_type: str
+    case_number: str
+    parties_claimant: str
+    parties_defendant: str
+    date_of_issue: str
+    section_type: str
+    is_first_chunk: bool
+    is_last_chunk: bool
+
+
+@dataclass(frozen=True)
+class RetrievedChunk:
+    """Chunk returned by the retriever with debugging scores."""
+
+    chunk: LegalChunk
+    score: float
+    dense_rank: int | None = None
+    lexical_rank: int | None = None
+
+
+class ParagraphChunker:
+    """Split pages into paragraph-based chunks."""
+
+    def __init__(self, min_length: int = 50, max_length: int = 1024) -> None:
+        self.min_length = min_length
+        self.max_length = max_length
+
+    def chunk_page(self, page: LegalPage) -> list[LegalChunk]:
+        """Split a page into paragraph chunks."""
+        chunks: list[LegalChunk] = []
+        
+        page_lines = page.text.split("\n")
+        current_paragraph: list[str] = []
+        
+        for line in page_lines:
+            stripped = line.strip()
+            if not stripped:
+                if current_paragraph:
+                    chunk_text = " ".join(current_paragraph)
+                    if len(chunk_text) >= self.min_length:
+                        chunks.extend(self._create_chunks_from_text(chunk_text, page))
+                    current_paragraph = []
+            else:
+                current_paragraph.append(stripped)
+        
+        if current_paragraph:
+            chunk_text = " ".join(current_paragraph)
+            if len(chunk_text) >= self.min_length:
+                chunks.extend(self._create_chunks_from_text(chunk_text, page))
+        
+        if not chunks:
+            chunks.extend(self._create_chunk_from_full_page(page))
+        
+        return chunks
+
+    def _create_chunks_from_text(self, text: str, page: LegalPage) -> list[LegalChunk]:
+        """Split text into chunks respecting max_length."""
+        chunks: list[LegalChunk] = []
+        
+        if len(text) <= self.max_length:
+            chunks.append(self._make_chunk(text, page, 0))
+            return chunks
+        
+        sentences = self._split_sentences(text)
+        current_chunk: list[str] = []
+        current_length = 0
+        chunk_index = 0
+        
+        for sentence in sentences:
+            sentence_len = len(sentence)
+            if current_length + sentence_len > self.max_length and current_chunk:
+                chunk_text = " ".join(current_chunk)
+                chunks.append(self._make_chunk(chunk_text, page, chunk_index))
+                chunk_index += 1
+                
+                overlap_text = " ".join(current_chunk[-2:])
+                current_chunk = [overlap_text, sentence] if overlap_text else [sentence]
+                current_length = len(overlap_text) + len(sentence) + 1
+            else:
+                current_chunk.append(sentence)
+                current_length += sentence_len + 1
+        
+        if current_chunk:
+            chunk_text = " ".join(current_chunk)
+            chunks.append(self._make_chunk(chunk_text, page, chunk_index))
+        
+        return chunks
+
+    def _make_chunk(self, text: str, page: LegalPage, chunk_index: int) -> LegalChunk:
+        return LegalChunk(
+            doc_id=page.doc_id,
+            page_number=page.page_number,
+            chunk_index=chunk_index,
+            text=text,
+            retrieval_text=text,
+            doc_title=page.doc_title,
+            doc_type=page.doc_type,
+            doc_reference=page.doc_reference,
+            section_path=page.section_path,
+            content_type=page.content_type,
+            metadata_blob=page.metadata_blob,
+            case_type=page.doc_type,
+            case_number=page.doc_reference,
+            parties_claimant="",
+            parties_defendant="",
+            date_of_issue="",
+            section_type="body",
+            is_first_chunk=False,
+            is_last_chunk=False,
+        )
+
+    def _create_chunk_from_full_page(self, page: LegalPage) -> list[LegalChunk]:
+        """Create a single chunk from the full page text."""
+        return [self._make_chunk(page.text[:self.max_length], page, 0)]
+
+    def _split_sentences(self, text: str) -> list[str]:
+        """Simple sentence splitting."""
+        import re
+        sentence_end = re.compile(r'(?<=[.!?])\s+')
+        sentences = sentence_end.split(text)
+        return [s.strip() for s in sentences if s.strip()]
+
+
+class LegalDocumentChunker:
+    """Chunk legal documents by structure with metadata enrichment.
+    
+    This chunker is designed for legal documents (court cases, laws, etc.)
+    and respects:
+    - Document structure (orders, schedules, sections)
+    - Metadata enrichment (case info, parties, dates)
+    - Smart overlap between chunks
+    """
+
+    _ORDER_RE = re.compile(r"IT IS HEREBY ORDERED THAT", re.IGNORECASE)
+    _SCHEDULE_RE = re.compile(r"(?:^|\n)(?:SCHEDULE|Schedule)[\s]+(?:OF\s+)?(?:REASONS|REASON)", re.IGNORECASE)
+    _INTRODUCTION_RE = re.compile(r"(?:^|\n)(?:INTRODUCTION|INTRODUCTION\.|Background|BACKGROUND)", re.IGNORECASE)
+    _CONCLUSION_RE = re.compile(r"(?:^|\n)(?:CONCLUSION|CONCLUSION\.|Decision|DECISION|Ruling|RULING)", re.IGNORECASE)
+    _ANALYSIS_RE = re.compile(r"(?:^|\n)(?:ANALYSIS|DISCUSSION|ISSUES|FINDINGS)", re.IGNORECASE)
+    _DATE_RE = re.compile(r"Date of [Ii]ssue[:\s]*([A-Za-z0-9,\s]+?)(?:\n|$)")
+    _CLAIMANT_RE = re.compile(r"(?i)(?:Claimant|Plaintiff|Applicant)[:\s]+([^\n]+?)(?=\n\s*(?:and|Defendant|vs|v\.|Respondent)|$)", re.IGNORECASE)
+    _DEFENDANT_RE = re.compile(r"(?i)(?:Defendant|Respondent)[:\s]+([^\n]+?)(?=\n\s*(?:and|Claimant|vs|v\.)|$)", re.IGNORECASE)
+    _NUMBERED_PARAGRAPH_RE = re.compile(r"(?:^|\n)(\d+[A-Z]?\.\s+.{10,200})", re.MULTILINE)
+
+    def __init__(
+        self,
+        min_chunk_size: int = 100,
+        max_chunk_size: int = 1024,
+        include_metadata: bool = True,
+        section_overlap: bool = True,
+    ) -> None:
+        self.min_chunk_size = min_chunk_size
+        self.max_chunk_size = max_chunk_size
+        self.include_metadata = include_metadata
+        self.section_overlap = section_overlap
+
+    def extract_document_metadata(self, page: LegalPage) -> dict[str, str]:
+        """Extract metadata from the first page of a document."""
+        if page.page_number != 1:
+            return {}
+        
+        text = page.text
+        metadata: dict[str, str] = {
+            "case_type": page.doc_type or "unknown",
+            "case_number": page.doc_reference or "",
+            "date_of_issue": "",
+            "parties_claimant": "",
+            "parties_defendant": "",
+        }
+        
+        date_match = self._DATE_RE.search(text)
+        if date_match:
+            metadata["date_of_issue"] = date_match.group(1).strip()
+        
+        claimant_match = self._CLAIMANT_RE.search(text)
+        if claimant_match:
+            metadata["parties_claimant"] = claimant_match.group(1).strip()[:200]
+        
+        defendant_match = self._DEFENDANT_RE.search(text)
+        if defendant_match:
+            metadata["parties_defendant"] = defendant_match.group(1).strip()[:200]
+        
+        return metadata
+
+    def detect_section_type(self, text: str, page_num: int) -> str:
+        """Detect the type of section based on content."""
+        if self._ORDER_RE.search(text):
+            return "order"
+        if self._SCHEDULE_RE.search(text):
+            return "schedule"
+        if page_num == 1:
+            return "title"
+        if self._INTRODUCTION_RE.search(text):
+            return "introduction"
+        if self._CONCLUSION_RE.search(text):
+            return "conclusion"
+        if self._ANALYSIS_RE.search(text):
+            return "analysis"
+        if self._NUMBERED_PARAGRAPH_RE.search(text):
+            return "numbered_section"
+        return "body"
+
+    def chunk_page(
+        self,
+        page: LegalPage,
+        doc_metadata: dict[str, str],
+        is_first_page: bool = False,
+        is_last_page: bool = False,
+    ) -> list[LegalChunk]:
+        """Split a page into legal-aware chunks."""
+        chunks: list[LegalChunk] = []
+        
+        sections = self._split_into_sections(page.text)
+        
+        for section_idx, (section_type, section_text) in enumerate(sections):
+            if not section_text.strip() or len(section_text.strip()) < self.min_chunk_size:
+                continue
+            
+            section_chunks = self._chunk_text_by_size(
+                section_text,
+                page,
+                doc_metadata,
+                section_type,
+                section_idx,
+                is_first_page and section_idx == 0,
+                is_last_page and section_idx == len(sections) - 1,
+            )
+            chunks.extend(section_chunks)
+        
+        if not chunks:
+            chunks.append(self._create_chunk_from_text(
+                page.text[:self.max_chunk_size],
+                page,
+                doc_metadata,
+                "body",
+                0,
+                is_first_page,
+                is_last_page,
+            ))
+        
+        return chunks
+
+    def _split_into_sections(self, text: str) -> list[tuple[str, str]]:
+        """Split text into sections based on legal document markers."""
+        sections: list[tuple[str, str]] = []
+        
+        order_match = self._ORDER_RE.search(text)
+        schedule_match = self._SCHEDULE_RE.search(text)
+        
+        if order_match and schedule_match:
+            if order_match.start() < schedule_match.start():
+                sections.append(("order", text[:order_match.start()].strip()))
+                sections.append(("order_items", text[order_match.start():].strip()))
+            else:
+                sections.append(("schedule", text[:schedule_match.start()].strip()))
+                sections.append(("order_items", text[schedule_match.start():].strip()))
+        elif order_match:
+            sections.append(("order", text[order_match.start():].strip()))
+        elif schedule_match:
+            sections.append(("schedule", text[schedule_match.start():].strip()))
+        else:
+            sections.append(("body", text))
+        
+        if not sections:
+            sections.append(("body", text))
+        
+        return sections
+
+    def _chunk_text_by_size(
+        self,
+        text: str,
+        page: LegalPage,
+        doc_metadata: dict[str, str],
+        section_type: str,
+        section_index: int,
+        is_first_chunk: bool,
+        is_last_chunk: bool,
+    ) -> list[LegalChunk]:
+        """Split text into size-constrained chunks with overlap."""
+        chunks: list[LegalChunk] = []
+        
+        if len(text) <= self.max_chunk_size:
+            return [self._create_chunk_from_text(
+                text, page, doc_metadata, section_type, section_index,
+                is_first_chunk, is_last_chunk,
+            )]
+        
+        paragraphs = self._split_into_paragraphs(text)
+        current_chunk_parts: list[str] = []
+        current_length = 0
+        chunk_idx = 0
+        
+        for para in paragraphs:
+            para_len = len(para)
+            
+            if current_length + para_len > self.max_chunk_size and current_chunk_parts:
+                chunk_text = " ".join(current_chunk_parts)
+                chunks.append(self._create_chunk_from_text(
+                    chunk_text, page, doc_metadata, section_type, chunk_idx,
+                    is_first_chunk and chunk_idx == 0, False,
+                ))
+                chunk_idx += 1
+                
+                if self.section_overlap and len(current_chunk_parts) >= 2:
+                    overlap_text = " ".join(current_chunk_parts[-2:])
+                    current_chunk_parts = [overlap_text, para]
+                    current_length = len(overlap_text) + para_len + 1
+                else:
+                    current_chunk_parts = [para]
+                    current_length = para_len
+            else:
+                current_chunk_parts.append(para)
+                current_length += para_len + 1
+        
+        if current_chunk_parts:
+            chunk_text = " ".join(current_chunk_parts)
+            chunks.append(self._create_chunk_from_text(
+                chunk_text, page, doc_metadata, section_type, chunk_idx,
+                is_first_chunk and chunk_idx == 0, is_last_chunk,
+            ))
+        
+        return chunks
+
+    def _split_into_paragraphs(self, text: str) -> list[str]:
+        """Split text into paragraphs."""
+        lines = text.split("\n")
+        paragraphs: list[str] = []
+        current: list[str] = []
+        
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                if current:
+                    paragraphs.append(" ".join(current))
+                    current = []
+            else:
+                current.append(stripped)
+        
+        if current:
+            paragraphs.append(" ".join(current))
+        
+        if not paragraphs:
+            paragraphs = [text]
+        
+        return paragraphs
+
+    def _create_chunk_from_text(
+        self,
+        text: str,
+        page: LegalPage,
+        doc_metadata: dict[str, str],
+        section_type: str,
+        chunk_index: int,
+        is_first: bool,
+        is_last: bool,
+    ) -> LegalChunk:
+        """Create a LegalChunk with enriched metadata."""
+        
+        retrieval_text = text
+        if self.include_metadata:
+            prefix_parts = []
+            
+            if is_first and doc_metadata.get("case_number"):
+                case_info = doc_metadata["case_number"]
+                if doc_metadata.get("case_type"):
+                    case_info = f"{doc_metadata['case_type']} - {case_info}"
+                prefix_parts.append(f"[Case: {case_info}]")
+            
+            if doc_metadata.get("date_of_issue"):
+                prefix_parts.append(f"[Date: {doc_metadata['date_of_issue']}]")
+            
+            if prefix_parts:
+                retrieval_text = " ".join(prefix_parts) + " " + text
+        
+        metadata_blob = " ".join([
+            page.doc_title.lower() if page.doc_title else "",
+            page.doc_reference.lower() if page.doc_reference else "",
+            doc_metadata.get("case_type", "").lower(),
+            doc_metadata.get("date_of_issue", "").lower(),
+            section_type,
+        ])
+        
+        return LegalChunk(
+            doc_id=page.doc_id,
+            page_number=page.page_number,
+            chunk_index=chunk_index,
+            text=text,
+            retrieval_text=retrieval_text,
+            doc_title=page.doc_title,
+            doc_type=page.doc_type or doc_metadata.get("case_type", ""),
+            doc_reference=page.doc_reference or doc_metadata.get("case_number", ""),
+            section_path=page.section_path,
+            content_type=page.content_type,
+            metadata_blob=metadata_blob,
+            case_type=doc_metadata.get("case_type", page.doc_type or ""),
+            case_number=doc_metadata.get("case_number", page.doc_reference or ""),
+            parties_claimant=doc_metadata.get("parties_claimant", ""),
+            parties_defendant=doc_metadata.get("parties_defendant", ""),
+            date_of_issue=doc_metadata.get("date_of_issue", ""),
+            section_type=section_type,
+            is_first_chunk=is_first,
+            is_last_chunk=is_last,
+        )
+
+
 class _BM25Index:
     """Simple BM25 implementation with an inverted index."""
 
@@ -140,29 +559,122 @@ class LegalHybridRetriever:
         documents_indexed: int,
         rank_cutoff: int = 80,
         rrf_k: int = 20,
+        chunker: ParagraphChunker | LegalDocumentChunker | None = None,
+        embedding_model: Any | None = None,
     ) -> None:
         self.pages = pages
         self.page_count = len(pages)
         self.document_count = documents_indexed
         self._rank_cutoff = rank_cutoff
         self._rrf_k = rrf_k
+        self._chunker = chunker
+        
+        self.chunks: list[LegalChunk] = []
         self._bm25 = _BM25Index([_tokenize(page.retrieval_text) for page in pages])
         self._dense_embeddings = _normalize_embeddings(embeddings or [])
+        
+        if chunker and embedding_model:
+            self._build_chunks(chunker, embedding_model)
+
+    def _build_chunks(
+        self,
+        chunker: ParagraphChunker | LegalDocumentChunker,
+        embedding_model: Any,
+    ) -> None:
+        """Build chunks from pages with legal-aware metadata extraction."""
+        self.chunks = []
+        
+        is_legal_chunker = isinstance(chunker, LegalDocumentChunker)
+        
+        doc_metadata_cache: dict[str, dict[str, str]] = {}
+        
+        for page in self.pages:
+            doc_id = page.doc_id
+            
+            if is_legal_chunker and page.page_number == 1:
+                doc_metadata_cache[doc_id] = chunker.extract_document_metadata(page)
+                page_chunks = chunker.chunk_page(
+                    page,
+                    doc_metadata_cache[doc_id],
+                    is_first_page=True,
+                    is_last_page=len([p for p in self.pages if p.doc_id == doc_id]) == 1,
+                )
+            elif is_legal_chunker:
+                if doc_id not in doc_metadata_cache:
+                    doc_metadata_cache[doc_id] = chunker.extract_document_metadata(page)
+                doc_pages = [p for p in self.pages if p.doc_id == doc_id]
+                is_last = page.page_number == len(doc_pages)
+                page_chunks = chunker.chunk_page(
+                    page,
+                    doc_metadata_cache[doc_id],
+                    is_first_page=False,
+                    is_last_page=is_last,
+                )
+            else:
+                page_chunks = chunker.chunk_page(page)
+            
+            self.chunks.extend(page_chunks)
+        
+        if self.chunks and embedding_model:
+            chunk_texts = [chunk.retrieval_text for chunk in self.chunks]
+            chunk_embeddings = _embed_documents(embedding_model, chunk_texts) if embedding_model else None
+            self._chunk_embeddings = _normalize_embeddings(chunk_embeddings or [])
+        else:
+            self._chunk_embeddings = []
 
     @classmethod
-    def from_pdf_dir(cls, input_dir: str | Path, embedding_model: Any | None) -> "LegalHybridRetriever":
-        """Parse PDFs, build contextualized page units, and embed them once."""
+    def from_pdf_dir(
+        cls,
+        input_dir: str | Path,
+        embedding_model: Any | None,
+        chunking_strategy: str = "paragraph",
+        chunk_size: int = 512,
+        chunk_overlap: int = 50,
+        chunk_include_metadata: bool = True,
+    ) -> "LegalHybridRetriever":
+        """Parse PDFs, build contextualized page units, and optionally chunk them.
+        
+        Args:
+            input_dir: Directory containing PDF files
+            embedding_model: Model to use for embeddings (optional)
+            chunking_strategy: Strategy for chunking - "page", "paragraph", or "legal"
+            chunk_size: Maximum size of chunks
+            chunk_overlap: Overlap between chunks (for paragraph strategy)
+            chunk_include_metadata: Whether to include metadata in chunks (for legal strategy)
+        """
         if PdfReader is None:
             raise ImportError("pypdf is required for LegalHybridRetriever.")
 
         pdf_paths = sorted(Path(input_dir).rglob("*.pdf"))
+        if not pdf_paths:
+            raise ValueError(f"No PDF files found in {input_dir}")
+        
         pages: list[LegalPage] = []
         for pdf_path in pdf_paths:
             pages.extend(_extract_pages_from_pdf(pdf_path))
 
         retrieval_texts = [page.retrieval_text for page in pages]
         embeddings = _embed_documents(embedding_model, retrieval_texts) if embedding_model is not None else None
-        return cls(pages=pages, embeddings=embeddings, documents_indexed=len(pdf_paths))
+        
+        chunker: ParagraphChunker | LegalDocumentChunker | None = None
+        
+        if chunking_strategy == "paragraph":
+            chunker = ParagraphChunker(min_length=chunk_size // 4, max_length=chunk_size)
+        elif chunking_strategy == "legal":
+            chunker = LegalDocumentChunker(
+                min_chunk_size=chunk_size // 4,
+                max_chunk_size=chunk_size,
+                include_metadata=chunk_include_metadata,
+                section_overlap=chunk_overlap > 0,
+            )
+        
+        return cls(
+            pages=pages,
+            embeddings=embeddings,
+            documents_indexed=len(pdf_paths),
+            chunker=chunker,
+            embedding_model=embedding_model,
+        )
 
     def retrieve(
         self,
@@ -173,6 +685,13 @@ class LegalHybridRetriever:
         max_pages: int | None = None,
     ) -> list[RetrievedPage]:
         """Retrieve a small set of high-value pages for the question."""
+        # P0 FIX: Use chunk-level retrieval when chunks are available
+        chunk_embeds = getattr(self, '_chunk_embeddings', None)
+        has_chunk_embeds = bool(len(chunk_embeds)) if chunk_embeds is not None else False
+        
+        if self.chunks and has_chunk_embeds:
+            return self._retrieve_from_chunks(question_text, embedding_model, answer_type, max_pages)
+        
         if not self.pages:
             return []
 
@@ -221,7 +740,7 @@ class LegalHybridRetriever:
         scored_pages.sort(key=lambda item: item.score, reverse=True)
         return _select_pages(scored_pages, features, max_pages or _default_page_budget(answer_type))
 
-    def build_context(self, retrieved_pages: list[RetrievedPage], *, max_chars: int = 14000) -> str:
+    def build_context(self, retrieved_pages: list[RetrievedPage], *, max_chars: int = 25000) -> str:
         """Build compact context blocks from selected pages."""
         blocks: list[str] = []
         current_chars = 0
@@ -241,6 +760,143 @@ class LegalHybridRetriever:
             blocks.append(block)
             current_chars += len(block)
         return "\n\n".join(blocks)
+
+    def _retrieve_from_chunks(
+        self,
+        question_text: str,
+        embedding_model: Any,
+        answer_type: str,
+        max_pages: int | None,
+    ) -> list[RetrievedPage]:
+        """Retrieve using chunk-level embeddings for better precision."""
+        chunk_embeds = getattr(self, '_chunk_embeddings', None)
+        has_chunk_embeds = bool(len(chunk_embeds)) if chunk_embeds is not None else False
+        
+        if not self.chunks or not has_chunk_embeds:
+            return self._retrieve_pages_fallback(question_text, embedding_model, answer_type, max_pages)
+        
+        features = _extract_query_features(question_text)
+        query_tokens = _tokenize(features.normalized)
+        
+        # BM25 on chunks
+        chunk_texts = [chunk.retrieval_text for chunk in self.chunks]
+        chunk_bm25 = _BM25Index([_tokenize(text) for text in chunk_texts])
+        lexical_scores = chunk_bm25.score(query_tokens)
+        
+        # Dense on chunks
+        query_embedding = _embed_query(embedding_model, question_text)
+        dense_scores = _dense_scores(self._chunk_embeddings, query_embedding)
+        
+        dense_top_indices = _top_indices(dense_scores, self._rank_cutoff)
+        lexical_top_indices = _top_indices(lexical_scores, self._rank_cutoff)
+        dense_ranks = {index: rank for rank, index in enumerate(dense_top_indices, start=1)}
+        lexical_ranks = {index: rank for rank, index in enumerate(lexical_top_indices, start=1)}
+        
+        candidate_indices = set(dense_top_indices[: max(self._rank_cutoff // 2, 10)])
+        candidate_indices.update(index for index in lexical_top_indices if lexical_scores[index] > 0)
+        if not candidate_indices:
+            candidate_indices.update(dense_top_indices[:5])
+        
+        scored_chunks: list[tuple[int, float, int | None, int | None]] = []
+        for index in candidate_indices:
+            chunk = self.chunks[index]
+            score = 0.0
+            dense_rank = dense_ranks.get(index)
+            lexical_rank = lexical_ranks.get(index)
+            
+            # P2 FIX: Use 50/50 fusion weights
+            if dense_rank is not None:
+                score += 0.50 / (self._rrf_k + dense_rank)
+            if lexical_rank is not None and lexical_scores[index] > 0:
+                score += 0.50 / (self._rrf_k + lexical_rank)
+            elif dense_rank is None:
+                score += 0.65 / (self._rrf_k + (lexical_rank or 1))
+            
+            # P3 FIX: Increased metadata bonuses (2-3x)
+            score += _metadata_bonus_chunks(features, chunk)
+            
+            scored_chunks.append((index, score, dense_rank, lexical_rank))
+        
+        scored_chunks.sort(key=lambda x: x[1], reverse=True)
+        
+        # Get unique pages from top chunks
+        page_map: dict[tuple[str, int], tuple[LegalPage, float, int | None, int | None]] = {}
+        for chunk_idx, score, dense_rank, lexical_rank in scored_chunks:
+            chunk = self.chunks[chunk_idx]
+            key = (chunk.doc_id, chunk.page_number)
+            if key not in page_map or score > page_map[key][1]:
+                # Find corresponding LegalPage
+                page = next((p for p in self.pages if p.doc_id == chunk.doc_id and p.page_number == chunk.page_number), None)
+                if page:
+                    page_map[key] = (page, score, dense_rank, lexical_rank)
+            if len(page_map) >= (max_pages or _default_page_budget(answer_type)) * 2:
+                break
+        
+        retrieved_pages = [
+            RetrievedPage(page=page, score=score, dense_rank=dr, lexical_rank=lr)
+            for (page, score, dr, lr) in page_map.values()
+        ]
+        retrieved_pages.sort(key=lambda x: x.score, reverse=True)
+        
+        return _select_pages(retrieved_pages, features, max_pages or _default_page_budget(answer_type))
+
+    def _retrieve_pages_fallback(
+        self,
+        question_text: str,
+        embedding_model: Any,
+        answer_type: str,
+        max_pages: int | None,
+    ) -> list[RetrievedPage]:
+        """Fallback to page-level retrieval when chunks unavailable."""
+        if not self.pages:
+            return []
+        
+        features = _extract_query_features(question_text)
+        query_tokens = _tokenize(features.normalized)
+        lexical_scores = self._bm25.score(query_tokens)
+        if embedding_model is not None and self._has_dense_embeddings:
+            dense_scores = _dense_scores(self._dense_embeddings, _embed_query(embedding_model, question_text))
+        else:
+            dense_scores = [0.0] * len(self.pages)
+
+        dense_top_indices = _top_indices(dense_scores, self._rank_cutoff)
+        lexical_top_indices = _top_indices(lexical_scores, self._rank_cutoff)
+        dense_ranks = {index: rank for rank, index in enumerate(dense_top_indices, start=1)}
+        lexical_ranks = {index: rank for rank, index in enumerate(lexical_top_indices, start=1)}
+
+        candidate_indices = set(dense_top_indices[: max(self._rank_cutoff // 2, 10)])
+        candidate_indices.update(index for index in lexical_top_indices if lexical_scores[index] > 0)
+        if not candidate_indices:
+            candidate_indices.update(dense_top_indices[:5])
+
+        scored_pages: list[RetrievedPage] = []
+        for index in candidate_indices:
+            page = self.pages[index]
+            score = 0.0
+            dense_rank = dense_ranks.get(index)
+            lexical_rank = lexical_ranks.get(index)
+            # P2 FIX: 50/50 fusion
+            if dense_rank is not None and self._has_dense_embeddings:
+                score += 0.50 / (self._rrf_k + dense_rank)
+            if lexical_rank is not None and lexical_scores[index] > 0:
+                score += 0.50 / (self._rrf_k + lexical_rank)
+            elif not self._has_dense_embeddings and lexical_rank is not None:
+                score += 0.65 / (self._rrf_k + lexical_rank)
+            # P3 FIX: Increased bonuses
+            score += _metadata_bonus(features, page)
+            if page.content_type == "toc":
+                score -= 0.018
+            scored_pages.append(
+                RetrievedPage(
+                    page=page,
+                    score=score,
+                    dense_rank=dense_rank,
+                    lexical_rank=lexical_rank,
+                )
+            )
+
+        scored_pages.sort(key=lambda item: item.score, reverse=True)
+        return _select_pages(scored_pages, features, max_pages or _default_page_budget(answer_type))
 
     def to_retrieval_refs(self, retrieved_pages: list[RetrievedPage]) -> list[RetrievalRef]:
         """Convert retrieved pages into evaluator telemetry refs."""
@@ -525,6 +1181,43 @@ def _metadata_bonus(features: QueryFeatures, page: LegalPage) -> float:
         bonus += 0.010
     if features.prefers_first_page and page.page_number == 1:
         bonus += 0.020
+    return bonus
+
+
+def _metadata_bonus_chunks(features: QueryFeatures, chunk: LegalChunk) -> float:
+    """P3 FIX: Increased metadata bonuses for chunk-level retrieval (2-3x)."""
+    bonus = 0.0
+    metadata_parts = [
+        chunk.case_type.lower() if chunk.case_type else "",
+        chunk.case_number.lower() if chunk.case_number else "",
+        chunk.parties_claimant.lower() if chunk.parties_claimant else "",
+        chunk.parties_defendant.lower() if chunk.parties_defendant else "",
+        chunk.date_of_issue.lower() if chunk.date_of_issue else "",
+        chunk.section_type.lower() if chunk.section_type else "",
+        chunk.metadata_blob,
+    ]
+    metadata_blob = " ".join(metadata_parts)
+    text_lower = chunk.text.lower()
+    
+    if features.case_refs and any(case_ref.lower() in metadata_blob or case_ref.lower() in text_lower for case_ref in features.case_refs):
+        bonus += 0.080  # 3x from 0.028
+    if features.law_refs and any(law_ref.lower() in metadata_blob or law_ref.lower() in text_lower for law_ref in features.law_refs):
+        bonus += 0.072  # 3x from 0.024
+    if features.law_names and any(law_name in metadata_blob or law_name in text_lower for law_name in features.law_names):
+        bonus += 0.060  # 3x from 0.020
+    if features.article_refs and any(article_ref in metadata_blob or article_ref in text_lower for article_ref in features.article_refs):
+        bonus += 0.054  # 3x from 0.018
+    if features.section_refs and any(section_ref in metadata_blob or section_ref in text_lower for section_ref in features.section_refs):
+        bonus += 0.030  # 3x from 0.010
+    if features.prefers_first_page and chunk.is_first_chunk:
+        bonus += 0.060  # 3x from 0.020
+    
+    # Extra bonus for order sections (critical in legal docs)
+    if chunk.section_type == "order" or chunk.section_type == "order_items":
+        bonus += 0.050
+    if chunk.section_type == "title":
+        bonus += 0.040
+    
     return bonus
 
 

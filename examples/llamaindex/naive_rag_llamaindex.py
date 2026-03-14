@@ -524,25 +524,20 @@ sys.path.append(str(ROOT_DIR))
 from arlc import (  # noqa: E402
     EvaluationClient,
     LegalHybridRetriever,
+    MultiStepRetriever,
     SubmissionAnswer,
     SubmissionBuilder,
     Telemetry,
     TelemetryTimer,
     TimingMetrics,
     UsageMetrics,
+    create_embedding_model,
+    create_llm,
     get_config,
 )
 
 CONFIG = get_config()
 TOKENIZER = tiktoken.get_encoding("cl100k_base")
-LMSTUDIO_BASE_URL = (os.getenv("LMSTUDIO_BASE_URL") or "http://192.168.1.110:1234").rstrip("/")
-LMSTUDIO_OPENAI_BASE_URL = (os.getenv("LMSTUDIO_OPENAI_BASE_URL") or f"{LMSTUDIO_BASE_URL}/v1").rstrip("/")
-LMSTUDIO_API_KEY = "qwen"
-LMSTUDIO_LLM_MODEL = "qwen/qwen3.5-9b"
-LMSTUDIO_EMBED_MODEL = (os.getenv("LMSTUDIO_EMBED_MODEL") or "").strip()
-LMSTUDIO_REQUEST_TIMEOUT = float((os.getenv("LMSTUDIO_REQUEST_TIMEOUT") or "300").strip())
-LMSTUDIO_CONTEXT_WINDOW = int((os.getenv("LMSTUDIO_CONTEXT_WINDOW") or "8192").strip())
-LMSTUDIO_DISABLE_THINKING = 1
 
 
 class LMStudioLLM(OpenAI):
@@ -555,7 +550,7 @@ class LMStudioLLM(OpenAI):
     @property
     def metadata(self) -> LLMMetadata:
         return LLMMetadata(
-            context_window=LMSTUDIO_CONTEXT_WINDOW,
+            context_window=CONFIG.lmstudio_context_window,
             num_output=self.max_tokens or -1,
             is_chat_model=True,
             is_function_calling_model=False,
@@ -566,11 +561,12 @@ class LMStudioLLM(OpenAI):
     def _get_model_kwargs(self, **kwargs):
         """Inject chat_template_kwargs to disable thinking."""
         model_kwargs = super()._get_model_kwargs(**kwargs)
-        model_kwargs["extra_body"] = {
-            "chat_template_kwargs": {
-                "enable_thinking": False
+        if CONFIG.lmstudio_disable_thinking:
+            model_kwargs["extra_body"] = {
+                "chat_template_kwargs": {
+                    "enable_thinking": False
+                }
             }
-        }
         return model_kwargs
 
 
@@ -649,7 +645,7 @@ def _matches_model_name(available_name: str, requested_name: str) -> bool:
 def _fetch_available_models() -> list[str]:
     last_error: Exception | None = None
     try:
-        response = requests.get(f"{LMSTUDIO_OPENAI_BASE_URL}/models", timeout=5)
+        response = requests.get(f"{CONFIG.lmstudio_openai_base_url}/models", timeout=5)
         response.raise_for_status()
         payload = response.json()
         if isinstance(payload, dict) and isinstance(payload.get("data"), list):
@@ -658,11 +654,11 @@ def _fetch_available_models() -> list[str]:
         last_error = exc
 
     try:
-        native_response = requests.get(f"{LMSTUDIO_BASE_URL}/api/v1/models", timeout=5)
+        native_response = requests.get(f"{CONFIG.lmstudio_base_url}/api/v1/models", timeout=5)
         native_response.raise_for_status()
         raise RuntimeError(
             "LM Studio native API is reachable, but the OpenAI-compatible API is not. "
-            f"Please use or proxy the `/v1` endpoints at {LMSTUDIO_OPENAI_BASE_URL}."
+            f"Please use or proxy the `/v1` endpoints at {CONFIG.lmstudio_openai_base_url}."
         )
     except RuntimeError:
         raise
@@ -671,7 +667,7 @@ def _fetch_available_models() -> list[str]:
 
     raise RuntimeError(
         "LM Studio is not reachable via the OpenAI-compatible API. Check that the server is up and reachable at "
-        f"{LMSTUDIO_OPENAI_BASE_URL}."
+        f"{CONFIG.lmstudio_openai_base_url}."
     ) from last_error
 
 
@@ -681,12 +677,12 @@ def _ensure_lmstudio_ready() -> None:
     except Exception as exc:  # pragma: no cover - requires network access to remote LM Studio runtime
         raise RuntimeError(
             "LM Studio is not reachable. Make sure your friend's server is running and accessible. "
-            f"Expected base URL: {LMSTUDIO_BASE_URL}"
+            f"Expected base URL: {CONFIG.lmstudio_base_url}"
         ) from exc
 
-    required_models = [LMSTUDIO_LLM_MODEL]
-    if LMSTUDIO_EMBED_MODEL:
-        required_models.append(LMSTUDIO_EMBED_MODEL)
+    required_models = [CONFIG.lmstudio_llm_model]
+    if CONFIG.lmstudio_embed_model:
+        required_models.append(CONFIG.lmstudio_embed_model)
     missing_models = [
         model_name
         for model_name in required_models
@@ -702,18 +698,18 @@ def _ensure_lmstudio_ready() -> None:
 
 def _configure_models():
     Settings.llm = LMStudioLLM(
-        model=LMSTUDIO_LLM_MODEL,
-        api_key=LMSTUDIO_API_KEY,
-        api_base=LMSTUDIO_OPENAI_BASE_URL,
+        model=CONFIG.lmstudio_llm_model,
+        api_key=CONFIG.lmstudio_api_key,
+        api_base=CONFIG.lmstudio_openai_base_url,
         temperature=0.1,
-        timeout=LMSTUDIO_REQUEST_TIMEOUT,
+        timeout=CONFIG.lmstudio_request_timeout,
     )
-    if LMSTUDIO_EMBED_MODEL:
+    if CONFIG.lmstudio_embed_model:
         return LMStudioEmbedding(
-            model=LMSTUDIO_EMBED_MODEL,
-            api_key=LMSTUDIO_API_KEY,
-            api_base=LMSTUDIO_OPENAI_BASE_URL,
-            timeout=LMSTUDIO_REQUEST_TIMEOUT,
+            model=CONFIG.lmstudio_embed_model,
+            api_key=CONFIG.lmstudio_api_key,
+            api_base=CONFIG.lmstudio_openai_base_url,
+            timeout=CONFIG.lmstudio_request_timeout,
         )
     return None
 
@@ -842,7 +838,7 @@ def main() -> None:
     _ensure_lmstudio_ready()
     embedding_model = _configure_models()
 
-    # client = EvaluationClient.from_env()
+    client = None if DEBUG_RUN else EvaluationClient.from_env()
     questions = QUESTIONS
 
     if QUESTION_LIMIT > 0:
@@ -851,16 +847,31 @@ def main() -> None:
     print(f"Loaded {len(questions)} questions")
 
     print("Building legal-aware retriever...")
-    retriever = LegalHybridRetriever.from_pdf_dir(CONFIG.docs_dir, embedding_model)
+    retriever = LegalHybridRetriever.from_pdf_dir(
+        CONFIG.docs_dir,
+        embedding_model,
+        chunking_strategy=CONFIG.chunking_strategy,
+        chunk_size=CONFIG.chunk_size,
+        chunk_overlap=CONFIG.chunk_overlap,
+        chunk_include_metadata=CONFIG.chunk_include_metadata,
+    )
     print(f"Indexed {retriever.page_count} pages across {retriever.document_count} documents")
     if embedding_model is None:
         print("Embedding model not configured: using lexical + metadata retrieval only.")
+    if retriever.chunks:
+        print(f"Created {len(retriever.chunks)} chunks with strategy: {CONFIG.chunking_strategy}")
+
+    print("\nInitializing multi-step retrieval...")
+    multi_retriever = MultiStepRetriever(
+        base_retriever=retriever,
+        llm=Settings.llm,
+    )
 
     print("\nAnswering questions...")
     builder = SubmissionBuilder(
         architecture_summary=(
             "LlamaIndex legal-aware hybrid RAG with page-level contextual embeddings, BM25 fusion, "
-            f"TOC filtering, metadata boosts, and LM Studio generation via {LMSTUDIO_LLM_MODEL}"
+            f"TOC filtering, metadata boosts, and LM Studio generation via {CONFIG.lmstudio_llm_model}"
         ),
     )
     debug_answers: list[dict[str, object]] = []
@@ -870,12 +881,11 @@ def main() -> None:
         answer_type = question_item.get("answer_type", "free_text")
         print(f"[{index_number}/{len(questions)}] {question_id}")
 
-        retrieved_pages = retriever.retrieve(
+        context, retrieved_pages = multi_retriever.retrieve(
             question_text,
             embedding_model=embedding_model,
             answer_type=answer_type,
         )
-        context = retriever.build_context(retrieved_pages)
         prompt = build_prompt(context, question_text, answer_type)
 
         telemetry_timer = TelemetryTimer()
@@ -896,7 +906,7 @@ def main() -> None:
         response_text = "".join(response_chunks)
         answer = _parse_answer_by_type(response_text, answer_type)
         timing = telemetry_timer.finish()
-        retrieval_refs = retriever.to_retrieval_refs(retrieved_pages)
+        retrieval_refs = retriever.to_retrieval_refs(retrieved_pages) if retrieved_pages else []
         if DEBUG_RUN:
             answer_preview = _stringify_answer(answer)
             print(f"  Answer: {answer_preview}")
@@ -923,7 +933,7 @@ def main() -> None:
             ),
             retrieval=retrieval_refs,
             usage=usage,
-            model_name=LMSTUDIO_LLM_MODEL,
+            model_name=CONFIG.lmstudio_llm_model,
         )
         builder.add_answer(
             SubmissionAnswer(
